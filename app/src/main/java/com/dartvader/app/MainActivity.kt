@@ -38,7 +38,12 @@ import java.util.Date
 import java.util.Locale
 
 private fun fmt(ts: Long) = SimpleDateFormat("d MMM yyyy HH:mm", Locale.FRANCE).format(Date(ts))
-private fun mode(g: Game) = "${g.start}${if (g.dbl) " · double out" else ""}"
+private fun mode(g: Game): String {
+    val inText = when (g.startIn) { 2 -> "double in"; 3 -> "triple in"; else -> "" }
+    val outText = when (g.endOut) { 2 -> "double out"; 3 -> "triple out"; else -> "" }
+    val rules = listOf(inText, outText).filter { it.isNotEmpty() }.joinToString(" · ")
+    return "${g.start}${if (rules.isNotEmpty()) " · $rules" else ""}"
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -261,10 +266,40 @@ fun SetupScreen(s: Store) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf(301, 501, 701).forEach { m -> Choice("$m", s.start == m, Modifier.weight(1f)) { s.start = m; s.save() } }
     }
-    Label("Fin de partie")
+    Label("Début de partie (In)")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Choice("Fin libre", !s.dbl, Modifier.weight(1f)) { s.dbl = false; s.save() }
-        Choice("Double obligatoire", s.dbl, Modifier.weight(1f)) { s.dbl = true; s.save() }
+        Choice("Libre", s.startIn == 1, Modifier.weight(1f)) { s.startIn = 1; s.save() }
+        Choice("Double In", s.startIn == 2, Modifier.weight(1f)) { s.startIn = 2; s.save() }
+        Choice("Triple In", s.startIn == 3, Modifier.weight(1f)) { s.startIn = 3; s.save() }
+    }
+    Label("Fin de partie (Out)")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Choice("Libre", s.endOut == 1, Modifier.weight(1f)) { s.endOut = 1; s.save() }
+        Choice("Double Out", s.endOut == 2, Modifier.weight(1f)) { s.endOut = 2; s.save() }
+        Choice("Triple Out", s.endOut == 3, Modifier.weight(1f)) { s.endOut = 3; s.save() }
+    }
+    Label("Ordre des joueurs")
+    Panel(Modifier.fillMaxWidth().padding(bottom = 8.dp).clickable { s.randomizeOrder = !s.randomizeOrder; s.save() }) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Randomiser l'ordre", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = k.ink)
+                Text("Mélanger l'ordre des joueurs au lancement", color = k.muted, fontSize = 13.sp)
+            }
+            Switch(
+                checked = s.randomizeOrder,
+                onCheckedChange = { s.randomizeOrder = it; s.save() },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = k.primary,
+                    uncheckedThumbColor = k.muted,
+                    uncheckedTrackColor = k.surf
+                )
+            )
+        }
     }
     Label("Joueurs")
     s.names.forEachIndexed { i, n ->
@@ -291,15 +326,24 @@ fun GameScreen(s: Store, g: Game) {
     var inp by rememberSaveable { mutableStateOf("") }
     var multiplier by rememberSaveable { mutableStateOf(1) }
     var currentDarts by rememberSaveable { mutableStateOf(listOf<Int>()) }
+    var currentMultipliers by rememberSaveable { mutableStateOf(listOf<Int>()) }
     var pendingDartValue by remember { mutableStateOf(0) }
-    var askDouble by remember { mutableStateOf(false) }
+    var pendingDartMult by remember { mutableStateOf(1) }
+    var askFinishCheck by remember { mutableStateOf<Int?>(null) }
     var askQuit by remember { mutableStateOf(false) }
+    var inspectPlayerIndex by rememberSaveable { mutableStateOf<Int?>(null) }
 
     val startRem = g.rem(g.cur)
 
-    val runningScore = remember(startRem, currentDarts) {
+    val runningScore = remember(startRem, currentDarts, currentMultipliers, g) {
         var sc = startRem
-        for (d in currentDarts) {
+        var started = g.hasStarted(g.cur)
+        for ((idx, d) in currentDarts.withIndex()) {
+            val mult = currentMultipliers.getOrElse(idx) { 1 }
+            if (!started) {
+                if ((g.startIn == 2 && mult == 2) || (g.startIn == 3 && mult == 3)) started = true
+                else continue
+            }
             if (sc == 0) break
             sc = if (d > sc) d - sc else sc - d
         }
@@ -313,24 +357,28 @@ fun GameScreen(s: Store, g: Game) {
         if (n <= 50) inp = n.toString()
     }
 
-    fun submitDart(v: Int) {
+    fun submitDart(v: Int, mult: Int) {
         if (v > 180) return
         var testScore = runningScore
         val bounce = v > testScore
         testScore = if (bounce) v - testScore else testScore - v
 
-        val needsDoubleCheck = g.dbl && testScore == 0
+        val needsFinishCheck = (g.endOut == 2 && testScore == 0 && mult != 2) || (g.endOut == 3 && testScore == 0 && mult != 3)
 
-        if (needsDoubleCheck) {
+        if (needsFinishCheck) {
             pendingDartValue = v
-            askDouble = true
+            pendingDartMult = mult
+            askFinishCheck = g.endOut
         } else {
             val nextDarts = currentDarts + v
+            val nextMults = currentMultipliers + mult
             if (testScore == 0 || nextDarts.size >= 3) {
-                s.submit(nextDarts, true)
+                s.submit(nextDarts, nextMults)
                 currentDarts = emptyList()
+                currentMultipliers = emptyList()
             } else {
                 currentDarts = nextDarts
+                currentMultipliers = nextMults
             }
         }
         inp = ""
@@ -340,29 +388,39 @@ fun GameScreen(s: Store, g: Game) {
     fun validateDart() {
         val raw = inp.toIntOrNull() ?: return
         val v = raw * multiplier
-        submitDart(v)
+        submitDart(v, multiplier)
     }
 
     fun validateTurn() {
         if (currentDarts.isNotEmpty()) {
-            s.submit(currentDarts, true)
+            s.submit(currentDarts, currentMultipliers)
             currentDarts = emptyList()
+            currentMultipliers = emptyList()
             inp = ""
         }
     }
 
     Text(mode(g), color = k.muted)
     g.names.indices.chunked(2).forEach { row ->
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             row.forEach { i ->
                 val cur = i == g.cur && !g.done
-                Panel(Modifier.weight(1f), if (cur) k.hiBorder else k.line, if (cur) k.hi else k.surf) {
-                    Text(g.names[i], fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    Text("${g.rem(i)}", fontSize = 60.sp, fontWeight = FontWeight.Black)
+                Panel(
+                    Modifier
+                        .weight(1f)
+                        .clickable { inspectPlayerIndex = i },
+                    if (cur) k.hiBorder else k.line,
+                    if (cur) k.hi else k.surf
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(g.names[i], fontWeight = FontWeight.SemiBold, maxLines = 1, fontSize = 13.sp)
+                        Text("moy. %.1f".format(Locale.FRANCE, g.avg(i)), color = k.muted, fontSize = 11.sp)
+                    }
+                    Text("${g.rem(i)}", fontSize = 42.sp, fontWeight = FontWeight.Black)
                     val l = g.turns(i).lastOrNull()
                     Text(
-                        "moy. %.1f · %s".format(Locale.FRANCE, g.avg(i), if (l == null) "—" else if (l.bust) "volée ${l.v} (annulée)" else "dernière ${l.v} (${l.darts.joinToString("+")})${if (l.bounce) " (rebond)" else ""}"),
-                        color = if (cur && !k.hud) Color(0xFF6B6258) else k.muted, fontSize = 12.sp
+                        if (l == null) "—" else if (l.bust) "volée ${l.v} (annulée)" else "dernière ${l.v} (${l.darts.joinToString("+")})${if (l.bounce) " (rebond)" else ""}",
+                        color = if (cur && !k.hud) Color(0xFF6B6258) else k.muted, fontSize = 11.sp, maxLines = 1
                     )
                 }
             }
@@ -371,37 +429,37 @@ fun GameScreen(s: Store, g: Game) {
     }
 
     // Panel showing darts thrown this turn and running score
-    Panel(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp)) {
+    Panel(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Fléchettes du tour (${currentDarts.size}/3)", fontWeight = FontWeight.Bold, color = k.muted, fontSize = 13.sp)
-            Text("Reste visé : $runningScore", fontWeight = FontWeight.Bold, color = k.primary, fontSize = 14.sp)
+            Text("Fléchettes du tour (${currentDarts.size}/3)", fontWeight = FontWeight.Bold, color = k.muted, fontSize = 12.sp)
+            Text("Reste visé : $runningScore", fontWeight = FontWeight.Bold, color = k.primary, fontSize = 13.sp)
         }
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (i in 0 until 3) {
                 val dartVal = currentDarts.getOrNull(i)
                 Box(
                     Modifier
                         .weight(1f)
-                        .height(36.dp)
+                        .height(32.dp)
                         .background(if (dartVal != null) k.primary.copy(alpha = 0.15f) else k.surf, k.btn)
                         .border(k.bw, if (dartVal != null) k.primary else k.line, k.btn),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(if (dartVal != null) "$dartVal" else "—", fontWeight = FontWeight.Bold, color = if (dartVal != null) k.primary else k.muted)
+                    Text(if (dartVal != null) "$dartVal" else "—", fontWeight = FontWeight.Bold, color = if (dartVal != null) k.primary else k.muted, fontSize = 13.sp)
                 }
             }
         }
     }
 
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Au tour de", color = k.muted)
-            Text(g.names[g.cur], fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Au tour de", color = k.muted, fontSize = 12.sp)
+            Text(g.names[g.cur], fontSize = 18.sp, fontWeight = FontWeight.Bold)
         }
         Column(horizontalAlignment = Alignment.End) {
             Text(
                 if (inp.isEmpty()) "0" else if (multiplier > 1) "$inp × $multiplier = $evaluatedDart" else inp,
-                fontSize = if (multiplier > 1) 24.sp else 48.sp,
+                fontSize = if (multiplier > 1) 22.sp else 40.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (k.hud) k.cta else k.ink
             )
@@ -409,12 +467,12 @@ fun GameScreen(s: Store, g: Game) {
     }
 
     // Multiplier selector: Simple, Double, Triple
-    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         listOf(1 to "Simple (×1)", 2 to "Double (×2)", 3 to "Triple (×3)").forEach { (m, label) ->
             val sel = multiplier == m
             Button(
                 onClick = { multiplier = m },
-                modifier = Modifier.weight(1f).height(36.dp),
+                modifier = Modifier.weight(1f).height(32.dp),
                 shape = k.btn,
                 border = BorderStroke(k.bw, if (sel) k.primary else k.line),
                 colors = ButtonDefaults.buttonColors(
@@ -423,75 +481,82 @@ fun GameScreen(s: Store, g: Game) {
                 ),
                 contentPadding = PaddingValues(0.dp)
             ) {
-                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
 
     listOf("123", "456", "789").forEach { r ->
-        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            r.forEach { c -> Choice("$c", false, Modifier.weight(1f).height(44.dp)) { add(c) } }
+        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            r.forEach { c -> Choice("$c", false, Modifier.weight(1f).height(38.dp)) { add(c) } }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Choice("C", false, Modifier.weight(1f).height(44.dp)) { inp = "" }
-        Choice("0", false, Modifier.weight(1f).height(44.dp)) { add('0') }
-        Choice("⌫", false, Modifier.weight(1f).height(44.dp)) { inp = inp.dropLast(1) }
+    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Choice("⌫", false, Modifier.weight(1f).height(38.dp)) { inp = inp.dropLast(1) }
+        Choice("0", false, Modifier.weight(1f).height(38.dp)) { add('0') }
+        Choice("C", false, Modifier.weight(1f).height(38.dp)) { inp = "" }
     }
 
-    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Spacer(Modifier.height(4.dp))
+
+    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         OutlinedButton({ 
             if (currentDarts.isNotEmpty()) {
                 currentDarts = currentDarts.dropLast(1)
             } else {
                 s.undo()
             }
-        }, Modifier.weight(1f).height(46.dp), shape = k.btn) { 
-            Text(if (currentDarts.isNotEmpty()) "Effacer" else "Annuler", fontSize = 13.sp) 
+        }, Modifier.weight(1f).height(40.dp), shape = k.btn) { 
+            Text(if (currentDarts.isNotEmpty()) "Effacer" else "Annuler", fontSize = 12.sp) 
         }
         Button(
-            { validateDart() }, Modifier.weight(2f).height(46.dp), shape = k.btn,
+            { validateDart() }, Modifier.weight(2f).height(40.dp), shape = k.btn,
             colors = ButtonDefaults.buttonColors(containerColor = k.cta, contentColor = k.onCta),
             enabled = inp.isNotEmpty() && currentDarts.size < 3
-        ) { Text("Valider la fléchette", fontSize = 14.sp, fontWeight = FontWeight.Bold) }
+        ) { Text("Valider la fléchette", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
     }
 
     if (currentDarts.isNotEmpty()) {
         Button(
-            { validateTurn() }, Modifier.fillMaxWidth().height(42.dp).padding(bottom = 6.dp), shape = k.btn,
+            { validateTurn() }, Modifier.fillMaxWidth().height(38.dp).padding(bottom = 4.dp), shape = k.btn,
             colors = ButtonDefaults.buttonColors(containerColor = k.primary, contentColor = Color.White)
-        ) { Text("Valider le tour (${currentDarts.sum()} pts)", fontSize = 13.sp) }
+        ) { Text("Valider le tour (${currentDarts.sum()} pts)", fontSize = 12.sp) }
     }
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton({ s.pause() }, Modifier.weight(1f).height(38.dp), shape = k.btn, contentPadding = PaddingValues(0.dp)) { 
-            Text("Pause", fontSize = 12.sp, maxLines = 1) 
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        OutlinedButton({ s.pause() }, Modifier.weight(1f).height(34.dp), shape = k.btn, contentPadding = PaddingValues(0.dp)) { 
+            Text("Pause", fontSize = 11.sp, maxLines = 1) 
         }
-        OutlinedButton({ askQuit = true }, Modifier.weight(1f).height(38.dp), shape = k.btn, colors = ButtonDefaults.outlinedButtonColors(contentColor = k.red), contentPadding = PaddingValues(0.dp)) { 
-            Text("Abandonner", fontSize = 12.sp, maxLines = 1) 
+        OutlinedButton({ askQuit = true }, Modifier.weight(1f).height(34.dp), shape = k.btn, colors = ButtonDefaults.outlinedButtonColors(contentColor = k.red), contentPadding = PaddingValues(0.dp)) { 
+            Text("Abandonner", fontSize = 11.sp, maxLines = 1) 
         }
     }
 
-    if (askDouble) AlertDialog(
-        onDismissRequest = { askDouble = false },
+    if (askFinishCheck != null) AlertDialog(
+        onDismissRequest = { askFinishCheck = null },
         shape = k.dialog,
-        title = { Text("Fléchette dans un double ?") },
+        title = { Text(if (askFinishCheck == 2) "Fléchette dans un double ?" else "Fléchette dans un triple ?") },
         confirmButton = { 
             TextButton({ 
+                val effectiveMult = askFinishCheck!!
                 val nextDarts = currentDarts + pendingDartValue
-                s.submit(nextDarts, true)
+                val nextMults = currentMultipliers + effectiveMult
+                s.submit(nextDarts, nextMults)
                 currentDarts = emptyList()
+                currentMultipliers = emptyList()
                 inp = ""
-                askDouble = false 
+                askFinishCheck = null 
             }) { Text("Oui") } 
         },
         dismissButton = { 
             TextButton({ 
                 val nextDarts = currentDarts + pendingDartValue
-                s.submit(nextDarts, false)
+                val nextMults = currentMultipliers + 1
+                s.submit(nextDarts, nextMults)
                 currentDarts = emptyList()
+                currentMultipliers = emptyList()
                 inp = ""
-                askDouble = false 
+                askFinishCheck = null 
             }) { Text("Non") } 
         }
     )
@@ -533,6 +598,53 @@ fun GameScreen(s: Store, g: Game) {
             }
         }
     )
+
+    inspectPlayerIndex?.let { pIdx ->
+        val playerName = g.names.getOrNull(pIdx) ?: ""
+        val pTurns = g.turns(pIdx)
+        Dialog(onDismissRequest = { inspectPlayerIndex = null }) {
+            Panel(Modifier.fillMaxWidth()) {
+                Text(playerName.uppercase(), fontSize = 20.sp, fontWeight = FontWeight.Black, color = k.ink)
+                Spacer(Modifier.height(4.dp))
+                Text("Reste : ${g.rem(pIdx)} · Moy. : %.1f · Max : ${g.best(pIdx)}".format(Locale.FRANCE, g.avg(pIdx)), color = k.muted, fontSize = 12.sp)
+                Spacer(Modifier.height(12.dp))
+
+                if (pTurns.isEmpty()) {
+                    Text("Aucune volée enregistrée pour le moment.", color = k.muted, fontSize = 14.sp, modifier = Modifier.padding(vertical = 16.dp))
+                } else {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        pTurns.forEachIndexed { turnIdx, turn ->
+                            Panel(Modifier.fillMaxWidth()) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Volée ${turnIdx + 1}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = k.primary)
+                                    Text("${turn.v} pts", fontWeight = FontWeight.Black, fontSize = 15.sp, color = if (turn.bust) k.red else k.ink)
+                                }
+                                Text(
+                                    "Fléchettes : ${turn.darts.joinToString(" + ")}${if (turn.bounce) " (rebond)" else ""}${if (turn.bust) " — Volée annulée (Bust)" else ""}",
+                                    color = if (turn.bust) k.red else k.muted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    { inspectPlayerIndex = null },
+                    Modifier.fillMaxWidth().height(44.dp),
+                    shape = k.btn,
+                    colors = ButtonDefaults.buttonColors(containerColor = k.primary, contentColor = Color.White)
+                ) { Text("Fermer", fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
 }
 
 @Composable
